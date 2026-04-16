@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+import random
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.fsm.state import State, StatesGroup
@@ -7,9 +8,10 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 import logging
+import os
 
 # Настройка
-TOKEN = "5953700941:AAEzDnguBoQAeYkPAQOJ2awg1rMZIZXThU0"  # ВСТАВЬ НОВЫЙ ТОКЕН!
+TOKEN = os.getenv('BOT_TOKEN')
 bot = Bot(token=TOKEN)
 storage = MemoryStorage()
 dp = Dispatcher(storage=storage)
@@ -39,6 +41,7 @@ cursor.execute('''
         from_user INTEGER,
         to_user INTEGER,
         liked BOOLEAN,
+        seen BOOLEAN DEFAULT 0,
         UNIQUE(from_user, to_user)
     )
 ''')
@@ -63,10 +66,20 @@ class Register(StatesGroup):
 
 
 def verify_student_card(card_number):
+    """Проверяет номер зачётки: 6 цифр, первые 2 цифры от 20 до 26"""
     if not card_number.isdigit():
         return False, "Номер зачётки должен содержать только цифры!"
+
     if len(card_number) != 6:
         return False, "Номер зачётки должен состоять из 6 цифр!"
+
+    # Берём первые 2 цифры = год поступления
+    entry_year = int(card_number[:2])
+
+    # Проверяем, что год поступления от 2020 до 2026
+    if entry_year < 20 or entry_year > 26:
+        return False, f"Год поступления должен быть от 2020 до 2026! (первые 2 цифры от 20 до 26)"
+
     return True, "Верификация пройдена"
 
 
@@ -74,7 +87,7 @@ def main_menu():
     keyboard = ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="🔍 АНКЕТЫ")],
-            [KeyboardButton(text="💑 МАТЧИ"), KeyboardButton(text="👤 ПРОФИЛЬ")],
+            [KeyboardButton(text="💑 МЭТЧИ"), KeyboardButton(text="👤 ПРОФИЛЬ")],
             [KeyboardButton(text="🔄 ЗАПОЛНИТЬ АНКЕТУ ЗАНОВО")]
         ],
         resize_keyboard=True,
@@ -101,8 +114,10 @@ async def cmd_start(message: types.Message, state: FSMContext):
         await state.set_state(Register.name)
     else:
         await message.answer(
-            "🎓 Добро пожаловать! 🎓\n\n"
-            "🔒 Введи номер зачётки (6 цифр)\n\n✏️ Пример: 000001"
+            "🎓 Добро пожаловать в StudentLove! 🎓\n\n"
+            "🔒 Введи номер зачётки (6 цифр)\n"
+            "Первые 2 цифры - год поступления (20-26)\n\n"
+            "✏️ Пример: 201234"
         )
         await state.set_state(Register.student_card)
 
@@ -219,7 +234,7 @@ async def reg_photo(message: types.Message, state: FSMContext):
     await state.clear()
 
 
-# ========== ПРОСМОТР АНКЕТ ==========
+# ========== ПРОСМОТР АНКЕТ (РАНДОМ) ==========
 @dp.message(F.text == "🔍 АНКЕТЫ")
 async def view_profiles(message: types.Message):
     user_id = message.from_user.id
@@ -254,6 +269,9 @@ async def view_profiles(message: types.Message):
         await message.answer("😔 Новых анкет пока нет!\n\nЗагляни позже 👥")
         return
 
+    # РАНДОМНЫЙ ПОКАЗ
+    random.shuffle(profiles)
+
     await show_profile(message.chat.id, profiles[0], 0, profiles, user_id)
 
 
@@ -274,14 +292,14 @@ async def show_profile(chat_id, profile, index, profiles, user_id=None):
         await bot.send_message(chat_id, caption, reply_markup=keyboard)
 
 
-# ========== ЛАЙКИ И МАТЧИ ==========
+# ========== ЛАЙКИ С УВЕДОМЛЕНИЯМИ ==========
 @dp.callback_query(lambda c: c.data.startswith('like_'))
 async def process_like(callback: types.CallbackQuery):
     _, to_user, index = callback.data.split('_')
     from_user = callback.from_user.id
     to_user = int(to_user)
 
-    # Убираем кнопки у текущей анкеты
+    # Убираем кнопки
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except:
@@ -290,7 +308,20 @@ async def process_like(callback: types.CallbackQuery):
     cursor.execute("INSERT OR IGNORE INTO likes (from_user, to_user, liked) VALUES (?, ?, 1)", (from_user, to_user))
     conn.commit()
 
-    # Проверяем взаимность
+    # Обезличенное уведомление
+    cursor.execute("SELECT seen FROM likes WHERE from_user = ? AND to_user = ?", (from_user, to_user))
+    like_data = cursor.fetchone()
+
+    if like_data and not like_data[0]:
+        await bot.send_message(
+            to_user,
+            "💕 Кто-то лайкнул твою анкету!\n\n"
+            "Смотри анкеты, может быть это взаимно? 💘"
+        )
+        cursor.execute("UPDATE likes SET seen = 1 WHERE from_user = ? AND to_user = ?", (from_user, to_user))
+        conn.commit()
+
+    # Проверка мэтча
     cursor.execute("SELECT * FROM likes WHERE from_user = ? AND to_user = ? AND liked = 1", (to_user, from_user))
     if cursor.fetchone():
         cursor.execute("INSERT OR IGNORE INTO matches (user1, user2) VALUES (?, ?)",
@@ -306,15 +337,15 @@ async def process_like(callback: types.CallbackQuery):
         from_user_name = cursor.fetchone()[0]
 
         if match_username:
-            await bot.send_message(from_user, f"💘 Матч с {match_name}!\n\n📱 @{match_username}")
-            await bot.send_message(to_user, f"💘 Матч с {from_user_name}!\n\n📱 @{callback.from_user.username}")
+            await bot.send_message(from_user, f"💘 Мэтч с {match_name}!\n\n📱 @{match_username}")
+            await bot.send_message(to_user, f"💘 Мэтч с {from_user_name}!\n\n📱 @{callback.from_user.username}")
         else:
-            await bot.send_message(from_user, f"💘 Матч с {match_name}!")
-            await bot.send_message(to_user, f"💘 Матч с {from_user_name}!")
+            await bot.send_message(from_user, f"💘 Мэтч с {match_name}!")
+            await bot.send_message(to_user, f"💘 Мэтч с {from_user_name}!")
 
     await callback.answer("❤️ Лайк отправлен!", show_alert=False)
 
-    # Показываем следующую анкету
+    # Следующая анкета
     cursor.execute("SELECT search_gender FROM users WHERE user_id = ?", (from_user,))
     search_gender = cursor.fetchone()[0]
 
@@ -332,6 +363,7 @@ async def process_like(callback: types.CallbackQuery):
     profiles = cursor.fetchall()
 
     if profiles:
+        random.shuffle(profiles)
         await show_profile(callback.message.chat.id, profiles[0], 0, profiles, from_user)
     else:
         await callback.message.answer("🎉 Ты всё посмотрел! Зайди позже 🚀")
@@ -341,7 +373,6 @@ async def process_like(callback: types.CallbackQuery):
 async def process_skip(callback: types.CallbackQuery):
     from_user = callback.from_user.id
 
-    # Убираем кнопки у текущей анкеты
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except:
@@ -349,7 +380,6 @@ async def process_skip(callback: types.CallbackQuery):
 
     await callback.answer("❌ Пропущено", show_alert=False)
 
-    # Показываем следующую анкету
     cursor.execute("SELECT search_gender FROM users WHERE user_id = ?", (from_user,))
     search_gender = cursor.fetchone()[0]
 
@@ -367,13 +397,14 @@ async def process_skip(callback: types.CallbackQuery):
     profiles = cursor.fetchall()
 
     if profiles:
+        random.shuffle(profiles)
         await show_profile(callback.message.chat.id, profiles[0], 0, profiles, from_user)
     else:
         await callback.message.answer("🎉 Анкеты закончились!")
 
 
-# ========== МОИ МАТЧИ ==========
-@dp.message(F.text == "💑 МАТЧИ")
+# ========== МОИ МЭТЧИ ==========
+@dp.message(F.text == "💑 МЭТЧИ")
 async def my_matches(message: types.Message):
     user_id = message.from_user.id
 
@@ -392,10 +423,10 @@ async def my_matches(message: types.Message):
     matches = cursor.fetchall()
 
     if not matches:
-        await message.answer("💔 Пока нет матчей!\n\n🔍 Смотри анкеты и ставь лайки!")
+        await message.answer("💔 Пока нет мэтчей!\n\n🔍 Смотри анкеты и ставь лайки!")
         return
 
-    text = "💑 Твои матчи:\n\n"
+    text = "💑 Твои мэтчи:\n\n"
     for match in matches:
         cursor.execute("SELECT name, study_group, telegram_username FROM users WHERE user_id = ?", (match[0],))
         user = cursor.fetchone()
