@@ -10,16 +10,16 @@ from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMar
 import logging
 import os
 
-# Настройка
 TOKEN = os.getenv('BOT_TOKEN')
 bot = Bot(token=TOKEN)
 storage = MemoryStorage()
 dp = Dispatcher(storage=storage)
 logging.basicConfig(level=logging.INFO)
 
-# База данных
-conn = sqlite3.connect('dating.db')
+conn = sqlite3.connect('dating.db', check_same_thread=False)
 cursor = conn.cursor()
+
+# Таблица пользователей
 cursor.execute('''
     CREATE TABLE IF NOT EXISTS users (
         user_id INTEGER PRIMARY KEY,
@@ -32,9 +32,12 @@ cursor.execute('''
         study_group TEXT,
         bio TEXT,
         photo_id TEXT,
-        registered BOOLEAN DEFAULT 0
+        registered BOOLEAN DEFAULT 0,
+        complaints INTEGER DEFAULT 0
     )
 ''')
+
+# Таблица лайков
 cursor.execute('''
     CREATE TABLE IF NOT EXISTS likes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,6 +48,8 @@ cursor.execute('''
         UNIQUE(from_user, to_user)
     )
 ''')
+
+# Таблица мэтчей
 cursor.execute('''
     CREATE TABLE IF NOT EXISTS matches (
         user1 INTEGER,
@@ -52,8 +57,30 @@ cursor.execute('''
         PRIMARY KEY (user1, user2)
     )
 ''')
-conn.commit()
 
+# Таблица пропусков (чтобы анкеты не повторялись)
+cursor.execute('''
+    CREATE TABLE IF NOT EXISTS skips (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        from_user INTEGER,
+        to_user INTEGER,
+        UNIQUE(from_user, to_user)
+    )
+''')
+
+# Таблица жалоб
+cursor.execute('''
+    CREATE TABLE IF NOT EXISTS complaints (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        from_user INTEGER,
+        to_user INTEGER,
+        reason TEXT,
+        timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(from_user, to_user)
+    )
+''')
+
+conn.commit()
 
 class Register(StatesGroup):
     student_card = State()
@@ -64,24 +91,15 @@ class Register(StatesGroup):
     bio = State()
     photo = State()
 
-
 def verify_student_card(card_number):
-    """Проверяет номер зачётки: 6 цифр, первые 2 цифры от 20 до 26"""
     if not card_number.isdigit():
-        return False, "Номер зачётки должен содержать только цифры!"
-
+        return False, "Только цифры!"
     if len(card_number) != 6:
-        return False, "Номер зачётки должен состоять из 6 цифр!"
-
-    # Берём первые 2 цифры = год поступления
+        return False, "6 цифр!"
     entry_year = int(card_number[:2])
-
-    # Проверяем, что год поступления от 2020 до 2026
     if entry_year < 20 or entry_year > 26:
-        return False, f"Год поступления должен быть от 2020 до 2026! (первые 2 цифры от 20 до 26)"
-
-    return True, "Верификация пройдена"
-
+        return False, "Год поступления от 2020 до 2026 (первые 2 цифры 20-26)"
+    return True, "✅"
 
 def main_menu():
     keyboard = ReplyKeyboardMarkup(
@@ -90,122 +108,95 @@ def main_menu():
             [KeyboardButton(text="💑 МЭТЧИ"), KeyboardButton(text="👤 ПРОФИЛЬ")],
             [KeyboardButton(text="🔄 ЗАПОЛНИТЬ АНКЕТУ ЗАНОВО")]
         ],
-        resize_keyboard=True,
-        input_field_placeholder="Выбери действие 👇"
+        resize_keyboard=True
     )
     return keyboard
-
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     username = message.from_user.username
-
     cursor.execute("SELECT is_verified, registered FROM users WHERE user_id = ?", (user_id,))
     result = cursor.fetchone()
-
     if result and result[0] and result[1]:
-        await message.answer(
-            f"✨ С возвращением, {message.from_user.first_name}! ✨\n\nВыбери действие 👇",
-            reply_markup=main_menu()
-        )
+        await message.answer(f"✨ С возвращением! ✨", reply_markup=main_menu())
     elif result and result[0] and not result[1]:
-        await message.answer("✅ Верификация пройдена!\n\n👇 Как тебя зовут?")
+        await message.answer("✅ Верификация пройдена!\n👇 Как тебя зовут?")
         await state.set_state(Register.name)
     else:
-        await message.answer(
-            "🎓 Добро пожаловать в StudentLove! 🎓\n\n"
-            "🔒 Введи номер зачётки (6 цифр)\n"
-            "Первые 2 цифры - год поступления (20-26)\n\n"
-            "✏️ Пример: 201234"
-        )
+        await message.answer("🎓 Введи номер зачётки (6 цифр, первые 2 цифры 20-26)\nПример: 221234")
         await state.set_state(Register.student_card)
-
 
 @dp.message(Register.student_card)
 async def check_student_card(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("❌ Введи текст с 6 цифрами")
+        return
     card_number = message.text.strip()
     user_id = message.from_user.id
     username = message.from_user.username
-
     is_valid, result = verify_student_card(card_number)
     if not is_valid:
-        await message.answer(f"❌ {result}\n\n👇 Попробуй снова:")
+        await message.answer(f"❌ {result}\nПопробуй снова:")
         return
-
     cursor.execute("SELECT user_id FROM users WHERE student_card = ?", (card_number,))
-    existing = cursor.fetchone()
-    if existing and existing[0] != user_id:
-        await message.answer("❌ Этот номер зачётки уже зарегистрирован!\n\n👇 Введи свой номер:")
+    if cursor.fetchone():
+        await message.answer("❌ Эта зачётка уже зарегистрирована")
         return
-
     await state.update_data(student_card=card_number)
-    cursor.execute('''
-        INSERT OR REPLACE INTO users (user_id, telegram_username, student_card, is_verified, registered)
-        VALUES (?, ?, ?, 1, 0)
-    ''', (user_id, username, card_number))
+    cursor.execute('INSERT OR REPLACE INTO users (user_id, telegram_username, student_card, is_verified, registered) VALUES (?, ?, ?, 1, 0)', (user_id, username, card_number))
     conn.commit()
-
-    await message.answer("✅ Студенческий билет подтверждён!\n\n👇 Как тебя зовут?")
+    await message.answer("✅ Зачётка подтверждена!\n👇 Как тебя зовут?")
     await state.set_state(Register.name)
-
 
 @dp.message(Register.name)
 async def reg_name(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("❌ Введи имя")
+        return
     await state.update_data(name=message.text)
-    kb = ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="👨 Парень"), KeyboardButton(text="👩 Девушка")]],
-        resize_keyboard=True
-    )
+    kb = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="👨 Парень"), KeyboardButton(text="👩 Девушка")]], resize_keyboard=True)
     await message.answer("👇 Твой пол:", reply_markup=kb)
     await state.set_state(Register.gender)
-
 
 @dp.message(Register.gender)
 async def reg_gender(message: types.Message, state: FSMContext):
     gender_map = {"👨 Парень": "Мужской", "👩 Девушка": "Женский"}
     if message.text not in gender_map:
-        await message.answer("❌ Выбери из кнопок!")
+        await message.answer("❌ Выбери из кнопок")
         return
     await state.update_data(gender=gender_map[message.text])
-
-    kb = ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="👨 Парней")],
-            [KeyboardButton(text="👩 Девушек")],
-            [KeyboardButton(text="🔄 Без разницы")]
-        ],
-        resize_keyboard=True
-    )
-    await message.answer("👇 Кого хочешь искать?", reply_markup=kb)
+    kb = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="👨 Парней")], [KeyboardButton(text="👩 Девушек")], [KeyboardButton(text="🔄 Без разницы")]], resize_keyboard=True)
+    await message.answer("👇 Кого ищешь?", reply_markup=kb)
     await state.set_state(Register.search_gender)
-
 
 @dp.message(Register.search_gender)
 async def reg_search_gender(message: types.Message, state: FSMContext):
     search_map = {"👨 Парней": "Мужской", "👩 Девушек": "Женский", "🔄 Без разницы": "Любой"}
     if message.text not in search_map:
-        await message.answer("❌ Выбери из кнопок!")
+        await message.answer("❌ Выбери из кнопок")
         return
     await state.update_data(search_gender=search_map[message.text])
-
-    await message.answer("📚 В какой группе учишься?\n\nПример: 22-УСБ, 21-ИС, 20-ПИН")
+    await message.answer("📚 Группа? (Пример: 22-УСБ)")
     await state.set_state(Register.study_group)
-
 
 @dp.message(Register.study_group)
 async def reg_group(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("❌ Введи группу")
+        return
     await state.update_data(study_group=message.text.upper())
-    await message.answer("📝 Расскажи о себе\n\nЧем увлекаешься? (до 200 символов)")
+    await message.answer("📝 Расскажи о себе (до 200 символов)")
     await state.set_state(Register.bio)
-
 
 @dp.message(Register.bio)
 async def reg_bio(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("❌ Введи описание")
+        return
     await state.update_data(bio=message.text[:200])
-    await message.answer("📸 Отправь своё фото")
+    await message.answer("📸 Отправь фото")
     await state.set_state(Register.photo)
-
 
 @dp.message(Register.photo, F.photo)
 async def reg_photo(message: types.Message, state: FSMContext):
@@ -213,280 +204,198 @@ async def reg_photo(message: types.Message, state: FSMContext):
     data = await state.get_data()
     user_id = message.from_user.id
     username = message.from_user.username
-
-    cursor.execute('''
-        UPDATE users 
-        SET telegram_username = ?, name = ?, gender = ?, search_gender = ?, 
-            study_group = ?, bio = ?, photo_id = ?, registered = 1
-        WHERE user_id = ?
-    ''', (username, data['name'], data['gender'], data['search_gender'],
-          data['study_group'], data['bio'], photo_id, user_id))
+    cursor.execute('UPDATE users SET telegram_username=?, name=?, gender=?, search_gender=?, study_group=?, bio=?, photo_id=?, registered=1 WHERE user_id=?', (username, data['name'], data['gender'], data['search_gender'], data['study_group'], data['bio'], photo_id, user_id))
     conn.commit()
-
-    await message.answer(
-        f"✅ Анкета создана!\n\n"
-        f"👤 {data['name']}\n"
-        f"📚 Группа: {data['study_group']}\n"
-        f"🎯 Ищет: {data['search_gender']}\n\n"
-        f"👇 Выбери действие",
-        reply_markup=main_menu()
-    )
+    await message.answer(f"✅ Анкета создана!\n👤 {data['name']}\n📚 {data['study_group']}\n🎯 Ищет: {data['search_gender']}", reply_markup=main_menu())
     await state.clear()
 
-
-# ========== ПРОСМОТР АНКЕТ (РАНДОМ) ==========
+# ========== ПРОСМОТР АНКЕТ (БЕЗ ПРОПУЩЕННЫХ И С ЖАЛОБАМИ) ==========
 @dp.message(F.text == "🔍 АНКЕТЫ")
 async def view_profiles(message: types.Message):
     user_id = message.from_user.id
-
-    cursor.execute("SELECT registered, is_verified, search_gender FROM users WHERE user_id = ?", (user_id,))
+    cursor.execute("SELECT registered, is_verified, search_gender FROM users WHERE user_id=?", (user_id,))
     user = cursor.fetchone()
-
-    if not user or not user[1]:
-        await message.answer("❌ Сначала пройди верификацию через /start")
+    if not user or not user[1] or not user[0]:
+        await message.answer("❌ Сначала создай анкету через /start")
         return
-
-    if not user[0]:
-        await message.answer("❌ Сначала заполни анкету через /start")
-        return
-
     search_gender = user[2]
-
-    if search_gender == "Любой":
-        gender_filter = ""
-    else:
-        gender_filter = f"AND gender = '{search_gender}'"
-
+    gender_filter = "" if search_gender == "Любой" else f"AND gender = '{search_gender}'"
     cursor.execute(f'''
-        SELECT user_id, name, study_group, bio, photo_id, gender FROM users 
-        WHERE user_id != ? AND registered = 1 AND is_verified = 1
-        AND user_id NOT IN (SELECT to_user FROM likes WHERE from_user = ?)
+        SELECT user_id, name, study_group, bio, photo_id, gender, complaints FROM users 
+        WHERE user_id != ? AND registered=1 AND is_verified=1 AND complaints < 10
+        AND user_id NOT IN (SELECT to_user FROM likes WHERE from_user=?)
+        AND user_id NOT IN (SELECT to_user FROM skips WHERE from_user=?)
         {gender_filter}
-    ''', (user_id, user_id))
+    ''', (user_id, user_id, user_id))
     profiles = cursor.fetchall()
-
     if not profiles:
-        await message.answer("😔 Новых анкет пока нет!\n\nЗагляни позже 👥")
+        await message.answer("😔 Новых анкет пока нет!")
         return
-
-    # РАНДОМНЫЙ ПОКАЗ
     random.shuffle(profiles)
-
     await show_profile(message.chat.id, profiles[0], 0, profiles, user_id)
 
-
 async def show_profile(chat_id, profile, index, profiles, user_id=None):
-    profile_user_id, name, study_group, bio, photo_id, gender = profile
+    puid, name, study_group, bio, photo_id, gender, complaints = profile
     gender_icon = "👨" if gender == "Мужской" else "👩"
-
     caption = f"{gender_icon} {name}\n📚 {study_group}\n📖 {bio[:100]}"
-
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❤️", callback_data=f"like_{profile_user_id}_{index}"),
-         InlineKeyboardButton(text="❌", callback_data=f"skip_{index}")]
+        [
+            InlineKeyboardButton(text="❤️", callback_data=f"like_{puid}_{index}"),
+            InlineKeyboardButton(text="❌", callback_data=f"skip_{puid}_{index}"),
+            InlineKeyboardButton(text="🚨", callback_data=f"complaint_{puid}_{index}")
+        ]
     ])
-
     if photo_id:
         await bot.send_photo(chat_id, photo_id, caption=caption, reply_markup=keyboard)
     else:
         await bot.send_message(chat_id, caption, reply_markup=keyboard)
 
-
-# ========== ЛАЙКИ С УВЕДОМЛЕНИЯМИ ==========
+# ========== ЛАЙК ==========
 @dp.callback_query(lambda c: c.data.startswith('like_'))
 async def process_like(callback: types.CallbackQuery):
     _, to_user, index = callback.data.split('_')
     from_user = callback.from_user.id
     to_user = int(to_user)
-
-    # Убираем кнопки
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except:
         pass
-
     cursor.execute("INSERT OR IGNORE INTO likes (from_user, to_user, liked) VALUES (?, ?, 1)", (from_user, to_user))
     conn.commit()
-
-    # Обезличенное уведомление
-    cursor.execute("SELECT seen FROM likes WHERE from_user = ? AND to_user = ?", (from_user, to_user))
+    cursor.execute("SELECT seen FROM likes WHERE from_user=? AND to_user=?", (from_user, to_user))
     like_data = cursor.fetchone()
-
     if like_data and not like_data[0]:
-        await bot.send_message(
-            to_user,
-            "💕 Кто-то лайкнул твою анкету!\n\n"
-            "Смотри анкеты, может быть это взаимно? 💘"
-        )
-        cursor.execute("UPDATE likes SET seen = 1 WHERE from_user = ? AND to_user = ?", (from_user, to_user))
+        await bot.send_message(to_user, "💕 Кто-то лайкнул твою анкету!\nСмотри анкеты, может быть это взаимно? 💘")
+        cursor.execute("UPDATE likes SET seen=1 WHERE from_user=? AND to_user=?", (from_user, to_user))
         conn.commit()
-
-    # Проверка мэтча
-    cursor.execute("SELECT * FROM likes WHERE from_user = ? AND to_user = ? AND liked = 1", (to_user, from_user))
+    cursor.execute("SELECT * FROM likes WHERE from_user=? AND to_user=? AND liked=1", (to_user, from_user))
     if cursor.fetchone():
-        cursor.execute("INSERT OR IGNORE INTO matches (user1, user2) VALUES (?, ?)",
-                       (min(from_user, to_user), max(from_user, to_user)))
+        cursor.execute("INSERT OR IGNORE INTO matches (user1, user2) VALUES (?, ?)", (min(from_user, to_user), max(from_user, to_user)))
         conn.commit()
-
-        cursor.execute("SELECT name, telegram_username FROM users WHERE user_id = ?", (to_user,))
+        cursor.execute("SELECT name, telegram_username FROM users WHERE user_id=?", (to_user,))
         match_data = cursor.fetchone()
-        match_name = match_data[0]
-        match_username = match_data[1]
+        if match_data:
+            match_name, match_username = match_data
+            cursor.execute("SELECT name FROM users WHERE user_id=?", (from_user,))
+            from_user_name = cursor.fetchone()[0]
+            if match_username:
+                await bot.send_message(from_user, f"💘 Мэтч с {match_name}!\n📱 @{match_username}")
+                await bot.send_message(to_user, f"💘 Мэтч с {from_user_name}!\n📱 @{callback.from_user.username}")
+            else:
+                await bot.send_message(from_user, f"💘 Мэтч с {match_name}!")
+                await bot.send_message(to_user, f"💘 Мэтч с {from_user_name}!")
+    await callback.answer("❤️ Лайк!", show_alert=False)
+    await load_next_profile(callback, from_user)
 
-        cursor.execute("SELECT name FROM users WHERE user_id = ?", (from_user,))
-        from_user_name = cursor.fetchone()[0]
-
-        if match_username:
-            await bot.send_message(from_user, f"💘 Мэтч с {match_name}!\n\n📱 @{match_username}")
-            await bot.send_message(to_user, f"💘 Мэтч с {from_user_name}!\n\n📱 @{callback.from_user.username}")
-        else:
-            await bot.send_message(from_user, f"💘 Мэтч с {match_name}!")
-            await bot.send_message(to_user, f"💘 Мэтч с {from_user_name}!")
-
-    await callback.answer("❤️ Лайк отправлен!", show_alert=False)
-
-    # Следующая анкета
-    cursor.execute("SELECT search_gender FROM users WHERE user_id = ?", (from_user,))
-    search_gender = cursor.fetchone()[0]
-
-    if search_gender == "Любой":
-        gender_filter = ""
-    else:
-        gender_filter = f"AND gender = '{search_gender}'"
-
-    cursor.execute(f'''
-        SELECT user_id, name, study_group, bio, photo_id, gender FROM users 
-        WHERE user_id != ? AND registered = 1 AND is_verified = 1
-        AND user_id NOT IN (SELECT to_user FROM likes WHERE from_user = ?)
-        {gender_filter}
-    ''', (from_user, from_user))
-    profiles = cursor.fetchall()
-
-    if profiles:
-        random.shuffle(profiles)
-        await show_profile(callback.message.chat.id, profiles[0], 0, profiles, from_user)
-    else:
-        await callback.message.answer("🎉 Ты всё посмотрел! Зайди позже 🚀")
-
-
+# ========== ПРОПУСК (СКРЫВАЕМ АНКЕТУ НАВСЕГДА ДЛЯ ЭТОГО ПОЛЬЗОВАТЕЛЯ) ==========
 @dp.callback_query(lambda c: c.data.startswith('skip_'))
 async def process_skip(callback: types.CallbackQuery):
+    _, to_user, index = callback.data.split('_')
     from_user = callback.from_user.id
-
+    to_user = int(to_user)
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except:
         pass
-
+    cursor.execute("INSERT OR IGNORE INTO skips (from_user, to_user) VALUES (?, ?)", (from_user, to_user))
+    conn.commit()
     await callback.answer("❌ Пропущено", show_alert=False)
+    await load_next_profile(callback, from_user)
 
-    cursor.execute("SELECT search_gender FROM users WHERE user_id = ?", (from_user,))
+# ========== ЖАЛОБА ==========
+@dp.callback_query(lambda c: c.data.startswith('complaint_'))
+async def process_complaint(callback: types.CallbackQuery):
+    _, to_user, index = callback.data.split('_')
+    from_user = callback.from_user.id
+    to_user = int(to_user)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except:
+        pass
+    cursor.execute("INSERT OR IGNORE INTO complaints (from_user, to_user, reason) VALUES (?, ?, ?)", (from_user, to_user, "неприемлемый контент"))
+    cursor.execute("UPDATE users SET complaints = complaints + 1 WHERE user_id = ?", (to_user,))
+    conn.commit()
+    cursor.execute("SELECT complaints FROM users WHERE user_id = ?", (to_user,))
+    complaints_count = cursor.fetchone()[0]
+    if complaints_count >= 10:
+        cursor.execute("UPDATE users SET registered = 0, name = NULL, bio = NULL, photo_id = NULL, study_group = NULL WHERE user_id = ?", (to_user,))
+        conn.commit()
+        await bot.send_message(to_user, "🚨 Твоя анкета скрыта из-за большого количества жалоб. Чтобы восстановить, нажми /start и заполни анкету заново.")
+    await callback.answer("🚨 Жалоба отправлена", show_alert=False)
+    await load_next_profile(callback, from_user)
+
+async def load_next_profile(callback, from_user):
+    cursor.execute("SELECT search_gender FROM users WHERE user_id=?", (from_user,))
     search_gender = cursor.fetchone()[0]
-
-    if search_gender == "Любой":
-        gender_filter = ""
-    else:
-        gender_filter = f"AND gender = '{search_gender}'"
-
+    gender_filter = "" if search_gender == "Любой" else f"AND gender = '{search_gender}'"
     cursor.execute(f'''
-        SELECT user_id, name, study_group, bio, photo_id, gender FROM users 
-        WHERE user_id != ? AND registered = 1 AND is_verified = 1
-        AND user_id NOT IN (SELECT to_user FROM likes WHERE from_user = ?)
+        SELECT user_id, name, study_group, bio, photo_id, gender, complaints FROM users 
+        WHERE user_id != ? AND registered=1 AND is_verified=1 AND complaints < 10
+        AND user_id NOT IN (SELECT to_user FROM likes WHERE from_user=?)
+        AND user_id NOT IN (SELECT to_user FROM skips WHERE from_user=?)
         {gender_filter}
-    ''', (from_user, from_user))
+    ''', (from_user, from_user, from_user))
     profiles = cursor.fetchall()
-
     if profiles:
         random.shuffle(profiles)
         await show_profile(callback.message.chat.id, profiles[0], 0, profiles, from_user)
     else:
         await callback.message.answer("🎉 Анкеты закончились!")
 
-
 # ========== МОИ МЭТЧИ ==========
 @dp.message(F.text == "💑 МЭТЧИ")
 async def my_matches(message: types.Message):
     user_id = message.from_user.id
-
-    cursor.execute("SELECT registered, is_verified FROM users WHERE user_id = ?", (user_id,))
+    cursor.execute("SELECT registered, is_verified FROM users WHERE user_id=?", (user_id,))
     user = cursor.fetchone()
-
     if not user or not user[1] or not user[0]:
         await message.answer("❌ Сначала создай анкету через /start")
         return
-
-    cursor.execute('''
-        SELECT user2 FROM matches WHERE user1 = ?
-        UNION
-        SELECT user1 FROM matches WHERE user2 = ?
-    ''', (user_id, user_id))
+    cursor.execute('SELECT user2 FROM matches WHERE user1=? UNION SELECT user1 FROM matches WHERE user2=?', (user_id, user_id))
     matches = cursor.fetchall()
-
     if not matches:
-        await message.answer("💔 Пока нет мэтчей!\n\n🔍 Смотри анкеты и ставь лайки!")
+        await message.answer("💔 Пока нет мэтчей!")
         return
-
     text = "💑 Твои мэтчи:\n\n"
     for match in matches:
-        cursor.execute("SELECT name, study_group, telegram_username FROM users WHERE user_id = ?", (match[0],))
-        user = cursor.fetchone()
-        if user:
-            username_display = f" @{user[2]}" if user[2] else ""
-            text += f"👤 {user[0]} | 📚 {user[1]}{username_display}\n"
-
+        cursor.execute("SELECT name, study_group, telegram_username FROM users WHERE user_id=?", (match[0],))
+        u = cursor.fetchone()
+        if u:
+            text += f"👤 {u[0]} | 📚 {u[1]} @{u[2] if u[2] else 'без юзернейма'}\n"
     await message.answer(text)
 
-
-# ========== МОЙ ПРОФИЛЬ ==========
+# ========== ПРОФИЛЬ ==========
 @dp.message(F.text == "👤 ПРОФИЛЬ")
 async def my_profile(message: types.Message):
     user_id = message.from_user.id
-    cursor.execute('''
-        SELECT name, gender, search_gender, study_group, bio, photo_id, telegram_username 
-        FROM users WHERE user_id = ? AND registered = 1
-    ''', (user_id,))
+    cursor.execute('SELECT name, gender, search_gender, study_group, bio, photo_id, telegram_username FROM users WHERE user_id=? AND registered=1', (user_id,))
     user = cursor.fetchone()
-
     if not user:
-        await message.answer("❌ Анкета не найдена!\n\nНапиши /start")
+        await message.answer("❌ Анкета не найдена!\nНапиши /start")
         return
-
     name, gender, search_gender, study_group, bio, photo_id, username = user
     gender_icon = "👨" if gender == "Мужской" else "👩"
-
-    text = f"{gender_icon} {name}\n📚 {study_group}\n🎯 Ищет: {search_gender}\n📖 {bio}\n📱 @{username if username else 'не указан'}"
-
+    text = f"{gender_icon} {name}\n📚 {study_group}\n🎯 Ищет: {search_gender}\n📖 {bio}\n📱 @{username or 'не указан'}"
     if photo_id:
         await bot.send_photo(message.chat.id, photo_id, caption=text)
     else:
         await message.answer(text)
 
-
-# ========== ЗАПОЛНИТЬ АНКЕТУ ЗАНОВО ==========
+# ========== ПЕРЕЗАПОЛНЕНИЕ ==========
 @dp.message(F.text == "🔄 ЗАПОЛНИТЬ АНКЕТУ ЗАНОВО")
 async def reset_profile(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
-
-    cursor.execute('''
-        UPDATE users 
-        SET name = NULL, gender = NULL, search_gender = NULL, 
-            study_group = NULL, bio = NULL, photo_id = NULL, registered = 0
-        WHERE user_id = ?
-    ''', (user_id,))
-
-    cursor.execute("DELETE FROM likes WHERE from_user = ? OR to_user = ?", (user_id, user_id))
-    cursor.execute("DELETE FROM matches WHERE user1 = ? OR user2 = ?", (user_id, user_id))
+    cursor.execute('UPDATE users SET name=NULL, gender=NULL, search_gender=NULL, study_group=NULL, bio=NULL, photo_id=NULL, registered=0, complaints=0 WHERE user_id=?', (user_id,))
+    cursor.execute("DELETE FROM likes WHERE from_user=? OR to_user=?", (user_id, user_id))
+    cursor.execute("DELETE FROM matches WHERE user1=? OR user2=?", (user_id, user_id))
+    cursor.execute("DELETE FROM skips WHERE from_user=? OR to_user=?", (user_id, user_id))
     conn.commit()
-
-    await message.answer("🔄 Старая анкета удалена!\n\n👇 Как тебя зовут?")
+    await message.answer("🔄 Анкета удалена!\n👇 Как тебя зовут?")
     await state.set_state(Register.name)
 
-
-# ========== ЗАПУСК ==========
 async def main():
-    print("✅ Бот StudentLove успешно запущен!")
+    print("✅ Бот StudentLove запущен!")
     await dp.start_polling(bot)
-
 
 if __name__ == "__main__":
     asyncio.run(main())
