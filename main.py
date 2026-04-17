@@ -19,6 +19,8 @@ logging.basicConfig(level=logging.INFO)
 conn = sqlite3.connect('dating.db', check_same_thread=False)
 cursor = conn.cursor()
 
+# ========== СОЗДАНИЕ ТАБЛИЦ И МИГРАЦИИ ==========
+
 # Таблица пользователей
 cursor.execute('''
     CREATE TABLE IF NOT EXISTS users (
@@ -36,11 +38,11 @@ cursor.execute('''
     )
 ''')
 
-# МИГРАЦИЯ: добавляем колонку complaints, если её нет
+# Миграция: добавляем колонку complaints
 try:
     cursor.execute("ALTER TABLE users ADD COLUMN complaints INTEGER DEFAULT 0")
     conn.commit()
-    print("✅ Добавлена колонка complaints")
+    print("✅ Добавлена колонка complaints в users")
 except:
     print("⚠️ Колонка complaints уже существует")
 
@@ -52,10 +54,17 @@ cursor.execute('''
         to_user INTEGER,
         liked BOOLEAN,
         seen BOOLEAN DEFAULT 0,
-        viewed BOOLEAN DEFAULT 0,
         UNIQUE(from_user, to_user)
     )
 ''')
+
+# Миграция: добавляем колонку viewed в likes
+try:
+    cursor.execute("ALTER TABLE likes ADD COLUMN viewed BOOLEAN DEFAULT 0")
+    conn.commit()
+    print("✅ Добавлена колонка viewed в likes")
+except:
+    print("⚠️ Колонка viewed уже существует")
 
 # Таблица мэтчей
 cursor.execute('''
@@ -248,7 +257,7 @@ async def view_profiles(message: types.Message):
         await message.answer("❌ Сначала создай анкету через /start")
         return
     search_gender = user[2]
-    gender_filter = "" if search_gender == "Любой" else f"AND gender = '{search_gender}'"
+    gender_filter = "" if search_gender == "Любой" else f"AND u.gender = '{search_gender}'"
 
     # СНАЧАЛА ПОЛУЧАЕМ ТЕХ, КТО ЛАЙКНУЛ ТЕБЯ (НО ТЫ ЕЩЁ НЕ ЛАЙКНУЛ ИХ И НЕ ПРОПУСТИЛ)
     cursor.execute(f'''
@@ -269,7 +278,6 @@ async def view_profiles(message: types.Message):
     conn.commit()
 
     if liked_you_profiles:
-        # Сначала показываем тех, кто лайкнул
         random.shuffle(liked_you_profiles)
         await show_profile(message.chat.id, liked_you_profiles[0], 0, liked_you_profiles, user_id, from_liked=True)
         return
@@ -280,7 +288,7 @@ async def view_profiles(message: types.Message):
         WHERE user_id != ? AND registered=1 AND is_verified=1 AND IFNULL(complaints,0) < 10
         AND user_id NOT IN (SELECT to_user FROM likes WHERE from_user=?)
         AND user_id NOT IN (SELECT to_user FROM skips WHERE from_user=?)
-        {gender_filter}
+        {gender_filter.replace('u.', '')}
     ''', (user_id, user_id, user_id))
     profiles = cursor.fetchall()
 
@@ -295,7 +303,6 @@ async def show_profile(chat_id, profile, index, profiles, user_id=None, from_lik
     puid, name, study_group, bio, photo_id, gender, complaints = profile
     gender_icon = "👨" if gender == "Мужской" else "👩"
 
-    # Если анкета из списка "лайкнули тебя", добавляем подсказку
     if from_liked:
         caption = f"💕 ЭТОТ ПОЛЬЗОВАТЕЛЬ ЛАЙКНУЛ ТЕБЯ! 💕\n\n{gender_icon} {name}\n📚 {study_group}\n📖 {bio[:100]}"
     else:
@@ -325,7 +332,6 @@ async def process_like(callback: types.CallbackQuery):
     except:
         pass
 
-    # Проверяем, есть ли уже лайк от этого пользователя
     cursor.execute("SELECT * FROM likes WHERE from_user=? AND to_user=?", (from_user, to_user))
     existing = cursor.fetchone()
 
@@ -336,8 +342,7 @@ async def process_like(callback: types.CallbackQuery):
         # УВЕДОМЛЕНИЕ ТОМУ, КОГО ЛАЙКНУЛИ
         await bot.send_message(
             to_user,
-            "💕 Кто-то лайкнул твою анкету!\n\n"
-            "Нажми 🔍 АНКЕТЫ, чтобы посмотреть, кто это! 💘"
+            "💕 Кто-то лайкнул твою анкету!\n\nНажми 🔍 АНКЕТЫ, чтобы посмотреть, кто это! 💘"
         )
 
     # Проверяем взаимность
@@ -412,7 +417,7 @@ async def load_next_profile(callback, from_user):
     if not result:
         return
     search_gender = result[0]
-    gender_filter = "" if search_gender == "Любой" else f"AND gender = '{search_gender}'"
+    gender_filter = "" if search_gender == "Любой" else f"AND u.gender = '{search_gender}'"
 
     # Сначала проверяем, есть ли ещё анкеты от тех, кто лайкнул
     cursor.execute(f'''
@@ -443,7 +448,7 @@ async def load_next_profile(callback, from_user):
         WHERE user_id != ? AND registered=1 AND is_verified=1 AND IFNULL(complaints,0) < 10
         AND user_id NOT IN (SELECT to_user FROM likes WHERE from_user=?)
         AND user_id NOT IN (SELECT to_user FROM skips WHERE from_user=?)
-        {gender_filter}
+        {gender_filter.replace('u.', '')}
     ''', (from_user, from_user, from_user))
     profiles = cursor.fetchall()
 
