@@ -353,7 +353,7 @@ async def load_next_profile(callback, from_user):
         await callback.message.answer("🎉 Анкеты закончились!")
 
 # ========== МОИ МЭТЧИ ==========
-@dp.message(F.text == "💑 МЭТЧИ")
+@dp.message(F.text == "💑 МЭТЧИ" or "💑 МАТЧИ")
 async def my_matches(message: types.Message):
     user_id = message.from_user.id
     cursor.execute("SELECT registered, is_verified FROM users WHERE user_id=?", (user_id,))
