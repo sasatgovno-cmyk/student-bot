@@ -32,10 +32,17 @@ cursor.execute('''
         study_group TEXT,
         bio TEXT,
         photo_id TEXT,
-        registered BOOLEAN DEFAULT 0,
-        complaints INTEGER DEFAULT 0
+        registered BOOLEAN DEFAULT 0
     )
 ''')
+
+# МИГРАЦИЯ: добавляем колонку complaints, если её нет
+try:
+    cursor.execute("ALTER TABLE users ADD COLUMN complaints INTEGER DEFAULT 0")
+    conn.commit()
+    print("✅ Добавлена колонка complaints")
+except:
+    print("⚠️ Колонка complaints уже существует")
 
 # Таблица лайков
 cursor.execute('''
@@ -58,7 +65,7 @@ cursor.execute('''
     )
 ''')
 
-# Таблица пропусков (чтобы анкеты не повторялись)
+# Таблица пропусков
 cursor.execute('''
     CREATE TABLE IF NOT EXISTS skips (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,7 +77,7 @@ cursor.execute('''
 
 # Таблица жалоб
 cursor.execute('''
-    CREATE TABLE IF NOT EXISTS complaints (
+    CREATE TABLE IF NOT EXISTS complaints_table (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         from_user INTEGER,
         to_user INTEGER,
@@ -209,7 +216,7 @@ async def reg_photo(message: types.Message, state: FSMContext):
     await message.answer(f"✅ Анкета создана!\n👤 {data['name']}\n📚 {data['study_group']}\n🎯 Ищет: {data['search_gender']}", reply_markup=main_menu())
     await state.clear()
 
-# ========== ПРОСМОТР АНКЕТ (БЕЗ ПРОПУЩЕННЫХ И С ЖАЛОБАМИ) ==========
+# ========== ПРОСМОТР АНКЕТ ==========
 @dp.message(F.text == "🔍 АНКЕТЫ")
 async def view_profiles(message: types.Message):
     user_id = message.from_user.id
@@ -222,7 +229,7 @@ async def view_profiles(message: types.Message):
     gender_filter = "" if search_gender == "Любой" else f"AND gender = '{search_gender}'"
     cursor.execute(f'''
         SELECT user_id, name, study_group, bio, photo_id, gender, complaints FROM users 
-        WHERE user_id != ? AND registered=1 AND is_verified=1 AND complaints < 10
+        WHERE user_id != ? AND registered=1 AND is_verified=1 AND IFNULL(complaints,0) < 10
         AND user_id NOT IN (SELECT to_user FROM likes WHERE from_user=?)
         AND user_id NOT IN (SELECT to_user FROM skips WHERE from_user=?)
         {gender_filter}
@@ -287,7 +294,7 @@ async def process_like(callback: types.CallbackQuery):
     await callback.answer("❤️ Лайк!", show_alert=False)
     await load_next_profile(callback, from_user)
 
-# ========== ПРОПУСК (СКРЫВАЕМ АНКЕТУ НАВСЕГДА ДЛЯ ЭТОГО ПОЛЬЗОВАТЕЛЯ) ==========
+# ========== ПРОПУСК ==========
 @dp.callback_query(lambda c: c.data.startswith('skip_'))
 async def process_skip(callback: types.CallbackQuery):
     _, to_user, index = callback.data.split('_')
@@ -312,13 +319,13 @@ async def process_complaint(callback: types.CallbackQuery):
         await callback.message.edit_reply_markup(reply_markup=None)
     except:
         pass
-    cursor.execute("INSERT OR IGNORE INTO complaints (from_user, to_user, reason) VALUES (?, ?, ?)", (from_user, to_user, "неприемлемый контент"))
-    cursor.execute("UPDATE users SET complaints = complaints + 1 WHERE user_id = ?", (to_user,))
+    cursor.execute("INSERT OR IGNORE INTO complaints_table (from_user, to_user, reason) VALUES (?, ?, ?)", (from_user, to_user, "неприемлемый контент"))
+    cursor.execute("UPDATE users SET complaints = IFNULL(complaints,0) + 1 WHERE user_id = ?", (to_user,))
     conn.commit()
     cursor.execute("SELECT complaints FROM users WHERE user_id = ?", (to_user,))
-    complaints_count = cursor.fetchone()[0]
-    if complaints_count >= 10:
-        cursor.execute("UPDATE users SET registered = 0, name = NULL, bio = NULL, photo_id = NULL, study_group = NULL WHERE user_id = ?", (to_user,))
+    complaints_count = cursor.fetchone()
+    if complaints_count and complaints_count[0] >= 10:
+        cursor.execute("UPDATE users SET registered = 0, name = NULL, bio = NULL, photo_id = NULL, study_group = NULL, complaints = 0 WHERE user_id = ?", (to_user,))
         conn.commit()
         await bot.send_message(to_user, "🚨 Твоя анкета скрыта из-за большого количества жалоб. Чтобы восстановить, нажми /start и заполни анкету заново.")
     await callback.answer("🚨 Жалоба отправлена", show_alert=False)
@@ -326,11 +333,14 @@ async def process_complaint(callback: types.CallbackQuery):
 
 async def load_next_profile(callback, from_user):
     cursor.execute("SELECT search_gender FROM users WHERE user_id=?", (from_user,))
-    search_gender = cursor.fetchone()[0]
+    result = cursor.fetchone()
+    if not result:
+        return
+    search_gender = result[0]
     gender_filter = "" if search_gender == "Любой" else f"AND gender = '{search_gender}'"
     cursor.execute(f'''
         SELECT user_id, name, study_group, bio, photo_id, gender, complaints FROM users 
-        WHERE user_id != ? AND registered=1 AND is_verified=1 AND complaints < 10
+        WHERE user_id != ? AND registered=1 AND is_verified=1 AND IFNULL(complaints,0) < 10
         AND user_id NOT IN (SELECT to_user FROM likes WHERE from_user=?)
         AND user_id NOT IN (SELECT to_user FROM skips WHERE from_user=?)
         {gender_filter}
